@@ -6,8 +6,8 @@ import Image from "next/image";
 import Link from "next/link";
 
 
-// export const revalidate = 300;
-export const dynamic = "force-dynamic";
+export const revalidate = 300;
+
 
 type Category = {
   _id: ObjectId;
