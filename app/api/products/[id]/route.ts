@@ -1,16 +1,31 @@
-// ddrduongqua1027_db_user
-// jl4DFbBmPmRRzEuZ
-import clientPromise from "@/lib/mongodb" // chỉnh đúng path của bạn
-import { NextResponse, NextRequest } from "next/server"
 
-import { ObjectId } from "mongodb"
-import cloudinary from "@/lib/cloudinary"
+import clientPromise from "@/lib/mongodb";
+import { NextResponse, NextRequest } from "next/server";
+import { ObjectId } from "mongodb";
+import { DeleteObjectCommand } from "@aws-sdk/client-s3";
+import { r2, R2_BUCKET_NAME } from "@/lib/r2";
 
-type Variant = {
-  cpu: string
-  ram: string
-  ssd: string
-  price: number
+type Image = {
+  url?: string;
+  publicId?: string;
+};
+
+function getR2Key(img: Image | null | undefined): string | null {
+  if (!img?.url) return null;
+
+  try {
+    const url = new URL(img.url);
+
+    if (url.hostname !== "images.302tech.vn") {
+      return null;
+    }
+
+    const key = decodeURIComponent(url.pathname.slice(1));
+
+    return key || null;
+  } catch {
+    return null;
+  }
 }
 
 export async function PUT(
@@ -20,12 +35,18 @@ export async function PUT(
   try {
     const { id } = await context.params;
 
+    // Kiểm tra ID
     if (!ObjectId.isValid(id)) {
-      return NextResponse.json({ message: "ID không hợp lệ" }, { status: 400 });
+      return NextResponse.json(
+        { message: "ID không hợp lệ" },
+        { status: 400 }
+      );
     }
+
     const client = await clientPromise;
     const db = client.db("laptop-shop");
 
+    // Lấy sản phẩm cũ
     const oldProduct = await db.collection("products").findOne({
       _id: new ObjectId(id),
     });
@@ -34,14 +55,6 @@ export async function PUT(
       return NextResponse.json(
         { message: "Không tìm thấy sản phẩm" },
         { status: 404 }
-      );
-    }
-
-    // 👉 validate id
-    if (!ObjectId.isValid(id)) {
-      return NextResponse.json(
-        { message: "ID không hợp lệ" },
-        { status: 400 }
       );
     }
 
@@ -55,30 +68,40 @@ export async function PUT(
       variants,
       description,
       descriptionImages,
-      categoryIds
+      categoryIds,
     } = body;
 
-    // 👉 validate
-    if (!name || name.trim().length < 5) {
+    // Validate tên
+    if (
+      typeof name !== "string" ||
+      name.trim().length < 5
+    ) {
       return NextResponse.json(
         { message: "Tên không hợp lệ" },
         { status: 400 }
       );
     }
 
-    if (!brandId) {
+    // Validate brand
+    if (
+      typeof brandId !== "string" ||
+      !ObjectId.isValid(brandId)
+    ) {
       return NextResponse.json(
-        { message: "Thiếu brand" },
+        { message: "Thiếu hoặc sai brand" },
         { status: 400 }
       );
     }
+
+    // Validate category
     if (
       categoryIds !== undefined &&
       (
         !Array.isArray(categoryIds) ||
         !categoryIds.every(
-          (id: unknown) =>
-            typeof id === "string" && ObjectId.isValid(id)
+          (categoryId: unknown) =>
+            typeof categoryId === "string" &&
+            ObjectId.isValid(categoryId)
         )
       )
     ) {
@@ -92,36 +115,48 @@ export async function PUT(
       ...new Set<string>(categoryIds ?? []),
     ].map((categoryId) => new ObjectId(categoryId));
 
-    if (!variants || !variants.length) {
+    // Validate cấu hình
+    if (!Array.isArray(variants) || variants.length === 0) {
       return NextResponse.json(
         { message: "Chưa có cấu hình" },
         { status: 400 }
       );
     }
 
-    // 👉 update data
+    // Validate danh sách ảnh
+    if (
+      (gallery !== undefined && !Array.isArray(gallery)) ||
+      (descriptionImages !== undefined &&
+        !Array.isArray(descriptionImages))
+    ) {
+      return NextResponse.json(
+        { message: "Danh sách ảnh không hợp lệ" },
+        { status: 400 }
+      );
+    }
+
+    // Dữ liệu cập nhật
     const updateData = {
-      name,
+      name: name.trim(),
       brandId: new ObjectId(brandId),
-        categoryIds: validCategoryIds,
+      categoryIds: validCategoryIds,
       slug: body.slug,
 
       mainImage,
-
       gallery,
-
       variants,
 
       isHot: body.isHot ?? false,
       isNew: body.isNew ?? false,
       isActive: body.isActive ?? true,
-    description: description || "",
 
+      description: description || "",
       descriptionImages: descriptionImages || [],
-// shortDescription:shortDescription || "",
+
       updatedAt: new Date(),
     };
 
+    // Cập nhật MongoDB
     const result = await db.collection("products").updateOne(
       { _id: new ObjectId(id) },
       { $set: updateData }
@@ -134,69 +169,99 @@ export async function PUT(
       );
     }
 
-      // ==========================================
+    // ==========================================
     // ẢNH CŨ
     // ==========================================
 
-    const oldImages = [
+    const oldImages: Image[] = [
       oldProduct.mainImage,
-      ...(oldProduct.gallery || []),
-      ...(oldProduct.descriptionImages || []),
+      ...(Array.isArray(oldProduct.gallery)
+        ? oldProduct.gallery
+        : []),
+      ...(Array.isArray(oldProduct.descriptionImages)
+        ? oldProduct.descriptionImages
+        : []),
     ];
 
     // ==========================================
     // ẢNH MỚI
     // ==========================================
 
-    const newImages = [
+    const newImages: Image[] = [
       mainImage,
-      ...(gallery || []),
-      ...(descriptionImages || []),
+      ...(Array.isArray(gallery) ? gallery : []),
+      ...(Array.isArray(descriptionImages)
+        ? descriptionImages
+        : []),
     ];
 
     // ==========================================
-    // TÌM ẢNH ĐÃ BỊ XÓA
+    // TẬP HỢP URL ẢNH MỚI
     // ==========================================
 
-    const removedImages = oldImages.filter(
-      (oldImg: any) =>
-        oldImg?.publicId &&
-        !newImages.some(
-          (newImg: any) =>
-            newImg?.publicId === oldImg.publicId
+    const newImageUrls = new Set(
+      newImages
+        .filter((img) => img?.url)
+        .map((img) => img.url)
+    );
+
+    // ==========================================
+    // TÌM ẢNH R2 ĐÃ BỊ XÓA
+    // ==========================================
+
+    const removedR2Keys = new Set<string>();
+
+    oldImages.forEach((img) => {
+      if (!img?.url) return;
+
+      // Ảnh vẫn còn trong sản phẩm thì không xóa
+      if (newImageUrls.has(img.url)) return;
+
+      const key = getR2Key(img);
+
+      if (key) {
+        removedR2Keys.add(key);
+      }
+    });
+
+    // ==========================================
+    // XÓA ẢNH TRÊN CLOUDFLARE R2
+    // ==========================================
+
+    const deleteResults = await Promise.allSettled(
+      [...removedR2Keys].map((key) =>
+        r2.send(
+          new DeleteObjectCommand({
+            Bucket: R2_BUCKET_NAME,
+            Key: key,
+          })
         )
+      )
     );
 
-    // ==========================================
-    // XÓA CLOUDINARY
-    // ==========================================
-
-    await Promise.all(
-      removedImages.map(async (img: any) => {
-        try {
-          await cloudinary.uploader.destroy(
-            img.publicId
-          );
-        } catch (err) {
-          console.error(
-            "Lỗi xóa Cloudinary:",
-            img.publicId,
-            err
-          );
-        }
-      })
-    );
-
+    deleteResults.forEach((deleteResult, index) => {
+      if (deleteResult.status === "rejected") {
+        console.error(
+          "R2 Delete Error:",
+          [...removedR2Keys][index],
+          deleteResult.reason
+        );
+      }
+    });
 
     return NextResponse.json({
       message: "Cập nhật thành công",
     });
 
   } catch (error) {
+    console.error("Update Product Error:", error);
+
     return NextResponse.json(
-      { message: "Lỗi server", error: String(error) },
+      {
+        message: "Lỗi server",
+        error: String(error),
+      },
       { status: 500 }
     );
   }
 }
-
