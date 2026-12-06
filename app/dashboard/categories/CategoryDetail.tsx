@@ -226,6 +226,7 @@ export default function CategoryDetail({
                     key={category._id}
                     className="border-b border-[#F3F4F6] hover:bg-[#FFF7ED] transition-all duration-200"
                   >
+                    
                     {/* IMAGE */}
                     <td className="px-4 py-2.5">
                       <img
